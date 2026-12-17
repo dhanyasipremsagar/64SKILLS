@@ -1,0 +1,410 @@
+#!/usr/bin/env bash
+# skills64 - one-command skill installer for 64SKILLS.
+#
+# Installs any of the repo's skills into Claude Code, Codex, Cursor, OpenCode
+# or Gemini, globally or per project. No Node, Python or network needed once
+# the repo is on disk. Works with the bash 3.2 that ships with macOS.
+#
+#   ./skills64 list                         list every skill
+#   ./skills64 search react                 find skills by keyword
+#   ./skills64 info tdd-workflow            show one skill's description
+#   ./skills64 install tdd-workflow seo     install named skills
+#   ./skills64 install --profile frontend   install a curated bundle
+#   ./skills64 install --all                install everything
+#   ./skills64 pick                         choose interactively
+#   ./skills64 installed                    show what skills64 installed
+#   ./skills64 uninstall seo                remove skills it installed
+#   ./skills64 update                       pull latest and refresh installs
+#   ./skills64 doctor                       check targets and setup
+#
+# Options for install/uninstall/pick/update:
+#   --target claude|codex|cursor|opencode|gemini|all   (default: claude)
+#   --project        install into ./.<tool>/skills of the current folder
+#   --link           symlink instead of copy (edits in the repo go live)
+#   --force          overwrite skills that were not installed by skills64
+#   --dry-run        print what would happen, change nothing
+
+set -euo pipefail
+
+VERSION="1.0.0"
+REPO_URL="https://github.com/dhanyasipremsagar/64SKILLS.git"
+MARKER=".skills64"
+
+# ---------- locate the repo ----------------------------------------------------
+resolve_root() {
+  local src="${BASH_SOURCE[0]:-$0}"
+  while [ -L "$src" ]; do
+    local dir; dir="$(cd "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+  done
+  cd "$(dirname "$src")" && pwd
+}
+
+ROOT="$(resolve_root 2>/dev/null || true)"
+if [ -z "$ROOT" ] || [ ! -d "$ROOT/skills" ]; then
+  # Running from a pipe (curl ... | bash): use or create a local clone.
+  ROOT="${SKILLS64_HOME:-$HOME/.64skills}"
+  if [ ! -d "$ROOT/skills" ]; then
+    command -v git >/dev/null 2>&1 || { echo "skills64: git is required" >&2; exit 1; }
+    echo "skills64: cloning 64SKILLS into $ROOT"
+    git clone --depth 1 "$REPO_URL" "$ROOT"
+  fi
+fi
+SKILLS_DIR="$ROOT/skills"
+PROFILES_DIR="$ROOT/skill-profiles"
+
+# ---------- output helpers -----------------------------------------------------
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  B=$'\033[1m'; D=$'\033[2m'; G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; C=$'\033[36m'; N=$'\033[0m'
+else
+  B=""; D=""; G=""; Y=""; R=""; C=""; N=""
+fi
+info() { printf '%s\n' "$*"; }
+ok()   { printf '%s✓%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s!%s %s\n' "$Y" "$N" "$*" >&2; }
+die()  { printf '%s✗%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+
+# ---------- skill metadata -----------------------------------------------------
+all_skills() {
+  local d
+  for d in "$SKILLS_DIR"/*/; do
+    [ -f "$d/SKILL.md" ] && basename "$d"
+  done
+}
+
+skill_exists() { [ -n "$1" ] && [ -f "$SKILLS_DIR/$1/SKILL.md" ]; }
+
+# Read one frontmatter field (handles single-line values and folded > / | blocks).
+skill_field() {
+  local skill="$1" key="$2"
+  awk -v key="$key" '
+    NR == 1 && $0 != "---" { exit }
+    NR > 1 && $0 == "---"  { exit }
+    collecting {
+      if ($0 ~ /^[ \t]+/) { sub(/^[ \t]+/, ""); val = val (val ? " " : "") $0; next }
+      collecting = 0
+    }
+    $0 ~ "^" key ":" {
+      v = $0; sub("^" key ":[ \t]*", "", v)
+      if (v ~ /^[>|][-+]?$/) { collecting = 1; next }
+      gsub(/^["'\'']|["'\'']$/, "", v); val = v
+    }
+    END { print val }
+  ' "$SKILLS_DIR/$skill/SKILL.md"
+}
+
+short() { local s="$1" w="${2:-90}"; [ "${#s}" -le "$w" ] && printf '%s' "$s" || printf '%s…' "${s:0:$((w-1))}"; }
+
+# ---------- targets ------------------------------------------------------------
+target_dir() {
+  local t="$1"
+  if [ "$PROJECT" = 1 ]; then
+    case "$t" in
+      claude)   echo "$PWD/.claude/skills" ;;
+      codex)    echo "$PWD/.agents/skills" ;;
+      cursor)   echo "$PWD/.cursor/skills" ;;
+      opencode) echo "$PWD/.opencode/skills" ;;
+      gemini)   echo "$PWD/.gemini/skills" ;;
+    esac
+  else
+    case "$t" in
+      claude)   echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" ;;
+      codex)    echo "$HOME/.agents/skills" ;;
+      cursor)   echo "$HOME/.cursor/skills" ;;
+      opencode) echo "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills" ;;
+      gemini)   echo "$HOME/.gemini/skills" ;;
+    esac
+  fi
+}
+
+expand_targets() {
+  case "$1" in
+    all) echo "claude codex cursor opencode gemini" ;;
+    claude|codex|cursor|opencode|gemini) echo "$1" ;;
+    *) die "unknown target '$1' (use claude, codex, cursor, opencode, gemini or all)" ;;
+  esac
+}
+
+# ---------- options ------------------------------------------------------------
+TARGET="claude"; PROJECT=0; LINK=0; FORCE=0; DRY=0; ALL=0; PROFILE=""; ARGS=()
+parse_opts() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target|-t)  TARGET="${2:?--target needs a value}"; shift ;;
+      --target=*)   TARGET="${1#*=}" ;;
+      --project|-p) PROJECT=1 ;;
+      --link)       LINK=1 ;;
+      --force|-f)   FORCE=1 ;;
+      --dry-run|-n) DRY=1 ;;
+      --all|-a)     ALL=1 ;;
+      --profile)    PROFILE="${2:?--profile needs a name}"; shift ;;
+      --profile=*)  PROFILE="${1#*=}" ;;
+      -*)           die "unknown option $1" ;;
+      *)            ARGS+=("$1") ;;
+    esac
+    shift
+  done
+  expand_targets "$TARGET" >/dev/null
+}
+
+run() { if [ "$DRY" = 1 ]; then info "${D}[dry-run]${N} $*"; else "$@"; fi; }
+
+# ---------- profiles -----------------------------------------------------------
+profile_skills() {
+  local f="$PROFILES_DIR/$1.txt"
+  [ -f "$f" ] || die "no profile '$1' (see: skills64 profiles)"
+  grep -v '^[[:space:]]*\(#\|$\)' "$f" | awk '{print $1}'
+}
+
+cmd_profiles() {
+  local f name desc count
+  info "${B}Profiles${N} (install with: skills64 install --profile <name>)"
+  for f in "$PROFILES_DIR"/*.txt; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f" .txt)"
+    desc="$(sed -n 's/^# *//p' "$f" | head -1)"
+    count="$(grep -cv '^[[:space:]]*\(#\|$\)' "$f" || true)"
+    printf '  %s%-14s%s %3s skills  %s\n' "$C" "$name" "$N" "$count" "$desc"
+  done
+}
+
+# ---------- commands -----------------------------------------------------------
+cmd_list() {
+  local s n=0
+  for s in $(all_skills); do
+    printf '  %s%-38s%s %s\n' "$C" "$s" "$N" "$(short "$(skill_field "$s" description)" 80)"
+    n=$((n+1))
+  done
+  info ""; info "${B}$n skills${N}. Search with: skills64 search <word>"
+}
+
+cmd_search() {
+  [ ${#ARGS[@]} -gt 0 ] || die "usage: skills64 search <word> [word...]"
+  local s desc hay q hit n=0
+  for s in $(all_skills); do
+    desc="$(skill_field "$s" description)"
+    hay="$(printf '%s %s' "$s" "$desc" | tr '[:upper:]' '[:lower:]')"
+    hit=1
+    for q in "${ARGS[@]}"; do
+      q="$(printf '%s' "$q" | tr '[:upper:]' '[:lower:]')"
+      case "$hay" in *"$q"*) ;; *) hit=0; break ;; esac
+    done
+    if [ "$hit" = 1 ]; then
+      printf '  %s%-38s%s %s\n' "$C" "$s" "$N" "$(short "$desc" 80)"
+      n=$((n+1))
+    fi
+  done
+  [ "$n" -gt 0 ] && info "" && info "$n match(es). Install with: skills64 install <name>" || info "No skills match '${ARGS[*]}'."
+}
+
+cmd_info() {
+  [ ${#ARGS[@]} -eq 1 ] || die "usage: skills64 info <skill>"
+  local s="${ARGS[0]}"
+  skill_exists "$s" || die "no skill named '$s'. Try: skills64 search ${s%%-*}"
+  info "${B}$s${N}"
+  info "$(skill_field "$s" description)" | fold -s -w 88
+  info ""
+  info "${D}Files:${N}"
+  (cd "$SKILLS_DIR/$s" && find . -type f | sed 's|^\./|  |' | sort)
+  info ""
+  local t
+  for t in claude codex cursor opencode gemini; do
+    local dest; dest="$(target_dir "$t")/$s"
+    [ -e "$dest" ] && info "  installed for ${G}$t${N} at $dest"
+  done
+}
+
+collect_selection() {
+  SELECTED=()
+  local s
+  if [ "$ALL" = 1 ]; then
+    for s in $(all_skills); do SELECTED+=("$s"); done
+  fi
+  if [ -n "$PROFILE" ]; then
+    for s in $(profile_skills "$PROFILE"); do SELECTED+=("$s"); done
+  fi
+  for s in ${ARGS[@]+"${ARGS[@]}"}; do SELECTED+=("$s"); done
+  [ ${#SELECTED[@]} -gt 0 ] || die "name some skills, or use --all, --profile <name> or: skills64 pick"
+  # de-duplicate, keep order
+  local seen=" " out=()
+  for s in "${SELECTED[@]}"; do
+    case "$seen" in *" $s "*) continue ;; esac
+    seen="$seen$s "; out+=("$s")
+  done
+  SELECTED=("${out[@]}")
+}
+
+install_one() {
+  local s="$1" t="$2" base dest
+  base="$(target_dir "$t")"; dest="$base/$s"
+  if ! skill_exists "$s"; then warn "skip $s: no such skill"; return 1; fi
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    if [ -e "$dest/$MARKER" ] || [ -L "$dest" ] || [ "$FORCE" = 1 ]; then
+      run rm -rf "$dest"
+    else
+      warn "skip $s for $t: $dest exists and was not installed by skills64 (use --force)"
+      return 1
+    fi
+  fi
+  run mkdir -p "$base"
+  if [ "$LINK" = 1 ]; then
+    run ln -s "$SKILLS_DIR/$s" "$dest"
+  else
+    run cp -R "$SKILLS_DIR/$s" "$dest"
+    if [ "$DRY" = 0 ]; then
+      printf 'source=%s\nversion=%s\ninstalled=%s\n' "$ROOT" "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$dest/$MARKER"
+    fi
+  fi
+}
+
+cmd_install() {
+  collect_selection
+  local t s ok_n fail_n
+  for t in $(expand_targets "$TARGET"); do
+    ok_n=0; fail_n=0
+    info "${B}→ $t${N}  $(target_dir "$t")"
+    for s in "${SELECTED[@]}"; do
+      if install_one "$s" "$t"; then ok_n=$((ok_n+1)); else fail_n=$((fail_n+1)); fi
+    done
+    if [ "$fail_n" -gt 0 ]; then ok "$t: $ok_n installed, $fail_n skipped"; else ok "$t: $ok_n installed"; fi
+  done
+  [ "$DRY" = 1 ] && info "Dry run only. Nothing was changed."
+  info "Restart your agent (or start a new session) to load new skills."
+}
+
+installed_in() {
+  local base; base="$(target_dir "$1")"
+  [ -d "$base" ] || return 0
+  local d
+  for d in "$base"/*; do
+    [ -e "$d" ] || continue
+    if [ -f "$d/$MARKER" ]; then basename "$d"
+    elif [ -L "$d" ]; then
+      case "$(readlink "$d")" in "$SKILLS_DIR"/*) basename "$d" ;; esac
+    fi
+  done
+}
+
+cmd_installed() {
+  local t list n
+  for t in $(expand_targets "$TARGET"); do
+    list="$(installed_in "$t")"
+    n=$(printf '%s' "$list" | grep -c . || true)
+    info "${B}$t${N} ($(target_dir "$t")): $n skill(s) from 64SKILLS"
+    [ -n "$list" ] && printf '%s\n' "$list" | sed 's/^/  /'
+  done
+}
+
+cmd_uninstall() {
+  local t s dest list
+  for t in $(expand_targets "$TARGET"); do
+    if [ "$ALL" = 1 ]; then list="$(installed_in "$t")"; else list="${ARGS[*]-}"; fi
+    [ -n "$list" ] || { info "$t: nothing to remove"; continue; }
+    for s in $list; do
+      dest="$(target_dir "$t")/$s"
+      if [ -f "$dest/$MARKER" ] || [ -L "$dest" ]; then
+        run rm -rf "$dest"; ok "removed $s from $t"
+      elif [ -e "$dest" ]; then
+        warn "left $dest alone: not installed by skills64"
+      fi
+    done
+  done
+}
+
+cmd_update() {
+  if [ -d "$ROOT/.git" ]; then
+    info "Pulling latest 64SKILLS…"
+    run git -C "$ROOT" pull --ff-only
+  else
+    warn "$ROOT is not a git clone; skipping pull"
+  fi
+  local t list
+  for t in $(expand_targets "$TARGET"); do
+    list="$(installed_in "$t")"
+    [ -n "$list" ] || continue
+    ARGS=($list); ALL=0; PROFILE=""
+    local saved="$TARGET"; TARGET="$t"; cmd_install; TARGET="$saved"
+  done
+}
+
+cmd_pick() {
+  local chosen=""
+  if command -v fzf >/dev/null 2>&1; then
+    chosen="$(
+      for s in $(all_skills); do printf '%s\t%s\n' "$s" "$(short "$(skill_field "$s" description)" 120)"; done |
+      fzf --multi --with-nth=1,2 --delimiter='\t' --prompt='skills (TAB to mark, ENTER to install) > ' \
+          --preview="sed -n '1,60p' '$SKILLS_DIR'/{1}/SKILL.md" | cut -f1
+    )"
+  else
+    info "Tip: install fzf for a searchable picker (brew install fzf)."
+    local q
+    printf 'Filter by keyword (blank for all): '; read -r q || true
+    ARGS=(); [ -n "$q" ] && ARGS=($q)
+    local i=0 names=() s desc hay
+    for s in $(all_skills); do
+      desc="$(skill_field "$s" description)"
+      hay="$(printf '%s %s' "$s" "$desc" | tr '[:upper:]' '[:lower:]')"
+      if [ -n "$q" ]; then case "$hay" in *"$(printf '%s' "$q" | tr '[:upper:]' '[:lower:]')"*) ;; *) continue ;; esac; fi
+      i=$((i+1)); names+=("$s")
+      printf '  %3d) %-36s %s\n' "$i" "$s" "$(short "$desc" 70)"
+    done
+    [ "$i" -gt 0 ] || die "no skills match '$q'"
+    printf 'Numbers to install (e.g. 1 3 5, or "all"): '; local picks; read -r picks || true
+    if [ "$picks" = all ]; then chosen="${names[*]}"; else
+      local p; for p in $picks; do
+        case "$p" in *[!0-9]*) continue ;; esac
+        [ "$p" -ge 1 ] && [ "$p" -le "$i" ] && chosen="$chosen ${names[$((p-1))]}"
+      done
+    fi
+  fi
+  [ -n "${chosen// /}" ] || { info "Nothing chosen."; return 0; }
+  ARGS=($chosen); ALL=0; PROFILE=""
+  cmd_install
+}
+
+cmd_doctor() {
+  info "${B}skills64 $VERSION${N}"
+  info "repo:   $ROOT ($(all_skills | wc -l | tr -d ' ') skills)"
+  [ -d "$ROOT/.git" ] && info "git:    $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  command -v fzf >/dev/null 2>&1 && info "fzf:    found (skills64 pick is searchable)" || info "fzf:    not found (optional)"
+  local t base n
+  for t in claude codex cursor opencode gemini; do
+    base="$(target_dir "$t")"
+    n=$(installed_in "$t" | grep -c . || true)
+    if [ -d "$(dirname "$base")" ]; then
+      printf '  %s%-9s%s %-48s %s from 64SKILLS\n' "$G" "$t" "$N" "$base" "$n"
+    else
+      printf '  %s%-9s%s %-48s tool folder not found\n' "$D" "$t" "$N" "$base"
+    fi
+  done
+  local bad=0 s
+  for s in $(all_skills); do
+    [ -n "$(skill_field "$s" name)" ] && [ -n "$(skill_field "$s" description)" ] || { warn "$s: SKILL.md is missing name or description"; bad=$((bad+1)); }
+  done
+  [ "$bad" = 0 ] && ok "all skill frontmatter looks valid"
+}
+
+usage() { sed -n '2,27p' "$ROOT/skills64" 2>/dev/null | sed 's/^# \{0,1\}//'; }
+
+main() {
+  local cmd="${1:-help}"; [ $# -gt 0 ] && shift
+  parse_opts "$@"
+  case "$cmd" in
+    list|ls)            cmd_list ;;
+    search|find)        cmd_search ;;
+    info|show)          cmd_info ;;
+    install|add|i)      cmd_install ;;
+    uninstall|remove|rm) cmd_uninstall ;;
+    installed)          cmd_installed ;;
+    update|upgrade)     cmd_update ;;
+    pick)               cmd_pick ;;
+    profiles)           cmd_profiles ;;
+    doctor)             cmd_doctor ;;
+    version|--version|-v) info "skills64 $VERSION" ;;
+    help|--help|-h)     usage ;;
+    *)                  die "unknown command '$cmd'. Run: skills64 help" ;;
+  esac
+}
+
+main "$@"
